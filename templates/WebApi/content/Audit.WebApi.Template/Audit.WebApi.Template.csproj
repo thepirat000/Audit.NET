@@ -38,8 +38,8 @@
 		<PackageReference Include="Audit.WebApi.Core" Version="*" />
 		<!--#if (EnableEntityFramework)-->
 		<PackageReference Include="Audit.EntityFramework.Core" Version="*" />
-		<PackageReference Include="Microsoft.EntityFrameworkCore" Version="*" />
-		<PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="*" />
+		<PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.*" />
+		<PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.*" />
 		<!--#endif-->
 		<!--#if (ServiceInterception)-->
 		<PackageReference Include="Audit.DynamicProxy" Version="*" />
