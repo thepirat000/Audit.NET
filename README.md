@@ -1197,3 +1197,13 @@ If you like this project please contribute in any of the following ways:
 
 - [Sponsoring this project](https://github.com/sponsors/thepirat000).
 - [![paypal](https://img.shields.io/badge/donate-PayPal-blue.svg)](https://www.paypal.com/cgi-bin/webscr?cmd=_donations&business=thepirat000%40hotmail.com&currency_code=USD&source=url)
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=thepirat000%2Faudit.net&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=thepirat000/audit.net&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=thepirat000/audit.net&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=thepirat000/audit.net&type=date&legend=top-left" />
+ </picture>
+</a>
