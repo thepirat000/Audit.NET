@@ -95,6 +95,12 @@ namespace Audit.ImmuDB.ConfigurationApi
         IImmuDbProviderConfigurator ConcurrentBatches(int concurrentBatches);
 
         /// <summary>
+        /// Sets a capacity for the batch queue per connection. When set, writes fail immediately if the queue is full. If not set, the queue is unbounded.
+        /// </summary>
+        /// <param name="capacity">The maximum number of queued writes. Must be greater than zero.</param>
+        IImmuDbProviderConfigurator BoundedQueueCapacity(int capacity);
+
+        /// <summary>
         /// Sets the expiration timeout for the events stored in ImmuDB. If not set, events will not expire.
         /// </summary>
         /// <param name="timespan">The expiration timeout for the events stored in ImmuDB.</param>

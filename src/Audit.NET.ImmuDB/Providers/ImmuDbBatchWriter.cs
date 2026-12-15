@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -24,31 +23,39 @@ internal sealed class ImmuDbBatchWriter
     private readonly Channel<PendingWrite> _channel;
     private readonly Task[] _writers;
 
-    public ImmuDbBatchWriter(ImmuClient client, int maxBatchSize, int concurrentBatches)
+    public ImmuDbBatchWriter(ImmuClient client, int maxBatchSize, int concurrentBatches, int? boundedQueueCapacity = null)
     {
         _client = client;
         _maxBatchSize = Math.Max(1, maxBatchSize);
         var writerCount = Math.Max(1, concurrentBatches);
-        _channel = Channel.CreateUnbounded<PendingWrite>(new UnboundedChannelOptions
-        {
-            SingleReader = writerCount == 1,
-            SingleWriter = false
-        });
+        _channel = boundedQueueCapacity.HasValue
+            ? Channel.CreateBounded<PendingWrite>(new BoundedChannelOptions(boundedQueueCapacity.Value)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = writerCount == 1,
+                SingleWriter = false
+            })
+            : Channel.CreateUnbounded<PendingWrite>(new UnboundedChannelOptions
+            {
+                SingleReader = writerCount == 1,
+                SingleWriter = false
+            });
         _writers = Enumerable.Range(0, writerCount)
             .Select(_ => Task.Run(RunAsync))
             .ToArray();
     }
 
     /// <summary>
-    /// Queues a write and completes when it is committed, or faults with the error of the write.
-    /// Throws <see cref="ObjectDisposedException"/> once <see cref="StopAsync"/> has been called.
+    /// Queues write and completes when it is committed, or faults with the error of write.
+    /// Throws <see cref="InvalidOperationException"/> if the bounded queue is full or <see cref="StopAsync"/> has been called.
     /// </summary>
-    public Task WriteAsync(byte[] key, byte[] value)
+    public Task WriteAsync(byte[] key, byte[] value, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         var pending = new PendingWrite(key, value);
 
-        // Fails once the channel is completed. A write accepted before that is always read by a writer loop,
-        // which only exits when the channel is completed and empty, so no accepted write is left uncompleted.
+        // Reject immediately if the bounded queue is full; do not wait for capacity.
         if (!_channel.Writer.TryWrite(pending))
         {
             throw new ObjectDisposedException(nameof(ImmuDbBatchWriter));
@@ -148,39 +155,5 @@ internal sealed class ImmuDbBatchWriter
         public byte[] Key { get; }
         public byte[] Value { get; }
         public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    }
-}
-
-/// <summary>
-/// Retries a write that ImmuDB rejected because the database is at its concurrent-commit limit (<c>max concurrency limit exceeded</c>).
-/// The server refuses such a write before writing anything, so it is safe to send again. The delay grows exponentially with jitter,
-/// so that the clients of all application instances spread their retries out instead of retrying in step.
-/// </summary>
-internal static class ServerBusyRetry
-{
-    private const int MaxAttempts = 10;
-    private static readonly ThreadLocal<Random> Jitter = new(() => new Random(Guid.NewGuid().GetHashCode()));
-
-    public static bool IsServerBusy(Exception ex)
-    {
-        return ex.Message.IndexOf("max concurrency limit exceeded", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    public static async Task RunAsync(Func<Task> write)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                await write().ConfigureAwait(false);
-                return;
-            }
-            catch (Exception ex) when (attempt < MaxAttempts && IsServerBusy(ex))
-            {
-                // 2, 4, 8 ... ms, at most 250 ms, times a random factor between 0.5 and 1.5
-                var delayMs = Math.Min(250, 1 << attempt) * (0.5 + Jitter.Value.NextDouble());
-                await Task.Delay(TimeSpan.FromMilliseconds(delayMs)).ConfigureAwait(false);
-            }
-        }
     }
 }

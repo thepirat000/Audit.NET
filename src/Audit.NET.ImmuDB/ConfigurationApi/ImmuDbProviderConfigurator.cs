@@ -18,6 +18,7 @@ namespace Audit.ImmuDB.ConfigurationApi
         internal bool _useVerifiedMethods;
         internal int? _maxBatchSize;
         internal int? _concurrentBatches;
+        internal int? _boundedQueueCapacity;
 
         public IImmuDbProviderConfigurator ClientBuilder(Action<ImmuClientBuilder> clientBuilderAction)
         {
@@ -102,6 +103,16 @@ namespace Audit.ImmuDB.ConfigurationApi
                 throw new ArgumentOutOfRangeException(nameof(concurrentBatches), "Must be greater than zero.");
             }
             _concurrentBatches = concurrentBatches;
+            return this;
+        }
+
+        public IImmuDbProviderConfigurator BoundedQueueCapacity(int capacity)
+        {
+            if (capacity < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(capacity), "Must be greater than zero.");
+            }
+            _boundedQueueCapacity = capacity;
             return this;
         }
 

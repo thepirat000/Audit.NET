@@ -23,7 +23,8 @@ namespace Audit.ImmuDB.UnitTest
                 .ValueSelector(_ => "value")
                 .UseVerifiedMethods()
                 .MaxBatchSize(64)
-                .ConcurrentBatches(4));
+                .ConcurrentBatches(4)
+                .BoundedQueueCapacity(128));
 
             Assert.That(dp.DatabaseName.GetValue(null), Is.EqualTo("database"));
             Assert.That(dp.Username.GetValue(null), Is.EqualTo("username"));
@@ -34,6 +35,7 @@ namespace Audit.ImmuDB.UnitTest
             Assert.That(dp.UseVerifiedMethods, Is.True);
             Assert.That(dp.MaxBatchSize, Is.EqualTo(64));
             Assert.That(dp.ConcurrentBatches, Is.EqualTo(4));
+            Assert.That(dp.BoundedQueueCapacity, Is.EqualTo(128));
         }
 
         [Test]
@@ -43,6 +45,7 @@ namespace Audit.ImmuDB.UnitTest
 
             Assert.That(dp.MaxBatchSize, Is.EqualTo(ImmuDbDataProvider.DefaultMaxBatchSize));
             Assert.That(dp.ConcurrentBatches, Is.EqualTo(ImmuDbDataProvider.DefaultConcurrentBatches));
+            Assert.That(dp.BoundedQueueCapacity, Is.Null);
         }
 
         [Test]
@@ -52,6 +55,8 @@ namespace Audit.ImmuDB.UnitTest
             Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider(c => c.ConcurrentBatches(0)));
             Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider { MaxBatchSize = 0 });
             Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider { ConcurrentBatches = -1 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider { BoundedQueueCapacity = 0 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider(c => c.BoundedQueueCapacity(0)));
         }
 
         [Test]
@@ -80,6 +85,12 @@ namespace Audit.ImmuDB.UnitTest
                 throw new InvalidOperationException("max concurrency limit exceeded");
             }));
             Assert.That(calls, Is.EqualTo(10), "Gives up after 10 attempts");
+        }
+
+        [Test]
+        public void ImmuDbDataProvider_ProcessExitIgnoresCleanupFailures()
+        {
+            Assert.DoesNotThrow(() => ImmuDbDataProvider.IgnoreCleanupFailure(() => throw new InvalidOperationException()));
         }
 
         [Test]

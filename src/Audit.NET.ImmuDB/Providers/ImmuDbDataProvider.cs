@@ -33,6 +33,7 @@ namespace Audit.ImmuDB.Providers;
 /// <item><b>ExpirationTimeout</b>: <c>TimeSpan</c> indicating the expiration timeout for the events stored in ImmuDB. If not set or set to NULL, events will not expire.</item>
 /// <item><b>MaxBatchSize</b>: <c>int</c> maximum number of events written in one transaction by the batched (non-verified, non-expiring) writes. Default is 256.</item>
 /// <item><b>ConcurrentBatches</b>: <c>int</c> number of batches in flight at once per ImmuDB connection. Default is 1.</item>
+/// <item><b>BoundedQueueCapacity</b>: <c>int</c> capacity of the batch queue. If not set, the queue is unbounded.</item>
 /// </list>
 /// </remarks>
 public class ImmuDbDataProvider : AuditDataProvider
@@ -99,6 +100,7 @@ public class ImmuDbDataProvider : AuditDataProvider
 
     private int _maxBatchSize = DefaultMaxBatchSize;
     private int _concurrentBatches = DefaultConcurrentBatches;
+    private int? _boundedQueueCapacity;
 
     /// <summary>
     /// Maximum number of events written in one transaction (<c>SetAll</c>) by the batched writes: those that are neither verified nor expiring.
@@ -123,30 +125,40 @@ public class ImmuDbDataProvider : AuditDataProvider
         get => _concurrentBatches;
         set => _concurrentBatches = value >= 1 ? value : throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.");
     }
+
+    /// <summary>
+    /// Capacity of the non-verified, non-expiring write queue per connection. If set, writes fail immediately when the queue is full.
+    /// If null (the default), the queue is unbounded. The value is shared by providers using the same connection and is taken from the first provider that creates its batch writer.
+    /// </summary>
+    public int? BoundedQueueCapacity
+    {
+        get => _boundedQueueCapacity;
+        set => _boundedQueueCapacity = value.HasValue && value.Value < 1 ? throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.") : value;
+    }
     
     static ImmuDbDataProvider()
     {
         // Register the ImmuDB SDK resources release on process exit
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => HandleProcessExit();
+    }
+
+    internal static void HandleProcessExit()
+    {
+        // Commit what is already queued before the SDK resources are released
+        IgnoreCleanupFailure(() => Task.WhenAll(BatchWriters.Values.Where(w => w.IsValueCreated).Select(w => w.Value.StopAsync())).Wait(TimeSpan.FromSeconds(5)));
+        IgnoreCleanupFailure(() => ImmuClient.ReleaseSdkResources().GetAwaiter().GetResult());
+    }
+
+    internal static void IgnoreCleanupFailure(Action cleanup)
+    {
+        try
         {
-            try
-            {
-                // Commit what is already queued before the SDK resources are released
-                Task.WhenAll(BatchWriters.Values.Where(w => w.IsValueCreated).Select(w => w.Value.StopAsync())).Wait(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                // Ignore any exceptions while draining the queued writes
-            }
-            try
-            {
-                ImmuClient.ReleaseSdkResources();
-            }
-            catch
-            {
-                // Ignore any exceptions during the release of resources
-            }
-        };
+            cleanup();
+        }
+        catch
+        {
+            // Ignore exceptions during process shutdown
+        }
     }
 
     /// <summary>
@@ -182,6 +194,10 @@ public class ImmuDbDataProvider : AuditDataProvider
             if (immuConfig._concurrentBatches.HasValue)
             {
                 ConcurrentBatches = immuConfig._concurrentBatches.Value;
+            }
+            if (immuConfig._boundedQueueCapacity.HasValue)
+            {
+                BoundedQueueCapacity = immuConfig._boundedQueueCapacity.Value;
             }
         }
     }
@@ -234,8 +250,8 @@ public class ImmuDbDataProvider : AuditDataProvider
             // Batched: queued, and committed together with the other events waiting on this connection.
             // The cancellation token is honored until the event is queued; once queued, it is written.
             cancellationToken.ThrowIfCancellationRequested();
-            var writer = BatchWriters.GetOrAdd(hash, _ => new Lazy<ImmuDbBatchWriter>(() => new ImmuDbBatchWriter(client, MaxBatchSize, ConcurrentBatches))).Value;
-            await writer.WriteAsync(key, value);
+            var writer = BatchWriters.GetOrAdd(hash, _ => new Lazy<ImmuDbBatchWriter>(() => new ImmuDbBatchWriter(client, MaxBatchSize, ConcurrentBatches, BoundedQueueCapacity))).Value;
+            await writer.WriteAsync(key, value, cancellationToken);
             return;
         }
 
