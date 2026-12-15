@@ -547,7 +547,7 @@ namespace Audit.ImmuDB.UnitTest
             var client = await provider.GetClientAsync(null);
             var writer = new ImmuDbBatchWriter(client, 16, 1);
 
-            // Writes race with StopAsync: each one is either refused (InvalidOperationException) or accepted and then committed
+            // Writes race with StopAsync: each one is either refused (ObjectDisposedException) or accepted and then committed
             var writes = Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
             {
                 try
@@ -598,6 +598,45 @@ namespace Audit.ImmuDB.UnitTest
             var client = await provider.GetClientAsync(null);
             var entry = await client.Get(key);
             Assert.That(Encoding.UTF8.GetString(entry.Value), Does.StartWith("SameKey"));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_BoundedQueueFull_RejectsWithQueueFullError()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var client = await provider.GetClientAsync(null);
+            var writer = new ImmuDbBatchWriter(client, 1, 1, 1);
+
+            // One write per commit and room for one more in the queue: a burst of writes must overflow it
+            var writes = Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
+            {
+                try
+                {
+                    await writer.WriteAsync(Encoding.UTF8.GetBytes($"full-{Guid.NewGuid()}"), Encoding.UTF8.GetBytes($"value{i}"));
+                    return "committed";
+                }
+                catch (ObjectDisposedException)
+                {
+                    return "disposed";
+                }
+                catch (InvalidOperationException)
+                {
+                    return "full";
+                }
+            })).ToArray();
+            var results = await Task.WhenAll(writes);
+            await writer.StopAsync();
+
+            Assert.That(results, Does.Contain("full"));
+            Assert.That(results, Does.Contain("committed"));
+            Assert.That(results, Does.Not.Contain("disposed"));
 
             await ImmuDbDataProvider.ResetClientCacheAsync();
         }

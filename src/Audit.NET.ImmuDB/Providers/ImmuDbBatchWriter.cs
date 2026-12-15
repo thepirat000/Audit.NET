@@ -22,11 +22,14 @@ internal sealed class ImmuDbBatchWriter
     private readonly int _maxBatchSize;
     private readonly Channel<PendingWrite> _channel;
     private readonly Task[] _writers;
+    private readonly int? _boundedQueueCapacity;
+    private volatile bool _stopped;
 
     public ImmuDbBatchWriter(ImmuClient client, int maxBatchSize, int concurrentBatches, int? boundedQueueCapacity = null)
     {
         _client = client;
         _maxBatchSize = Math.Max(1, maxBatchSize);
+        _boundedQueueCapacity = boundedQueueCapacity;
         var writerCount = Math.Max(1, concurrentBatches);
         _channel = boundedQueueCapacity.HasValue
             ? Channel.CreateBounded<PendingWrite>(new BoundedChannelOptions(boundedQueueCapacity.Value)
@@ -47,7 +50,8 @@ internal sealed class ImmuDbBatchWriter
 
     /// <summary>
     /// Queues write and completes when it is committed, or faults with the error of write.
-    /// Throws <see cref="InvalidOperationException"/> if the bounded queue is full or <see cref="StopAsync"/> has been called.
+    /// Throws <see cref="InvalidOperationException"/> if the bounded queue is full, and <see cref="ObjectDisposedException"/>
+    /// once <see cref="StopAsync"/> has been called.
     /// </summary>
     public Task WriteAsync(byte[] key, byte[] value, CancellationToken cancellationToken = default)
     {
@@ -58,7 +62,12 @@ internal sealed class ImmuDbBatchWriter
         // Reject immediately if the bounded queue is full; do not wait for capacity.
         if (!_channel.Writer.TryWrite(pending))
         {
-            throw new ObjectDisposedException(nameof(ImmuDbBatchWriter));
+            // _stopped is set before the channel is completed, so a write refused by a stopped writer always sees it
+            if (_stopped)
+            {
+                throw new ObjectDisposedException(nameof(ImmuDbBatchWriter));
+            }
+            throw new InvalidOperationException($"The ImmuDB write queue is full (BoundedQueueCapacity = {_boundedQueueCapacity}).");
         }
 
         return pending.Completion.Task;
@@ -69,6 +78,7 @@ internal sealed class ImmuDbBatchWriter
     /// </summary>
     public Task StopAsync()
     {
+        _stopped = true;
         _channel.Writer.TryComplete();
 
         return Task.WhenAll(_writers);
