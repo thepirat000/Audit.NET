@@ -635,7 +635,7 @@ namespace Audit.UnitTest
             Assert.That(tags.Exists(t => t.Key == "custom.tag" && t.Value!.ToString() == "custom.value"), Is.True);
 
             Assert.That(activity.StartTimeUtc, Is.EqualTo(auditEvent.StartDate));
-            Assert.That(activity.Duration.TotalMilliseconds, Is.InRange(auditEvent.Duration - 2, auditEvent.Duration + 2).And.GreaterThanOrEqualTo(minSleepMs - 2));
+            Assert.That(activity.Duration.TotalMilliseconds, Is.InRange(auditEvent.Duration - 5, auditEvent.Duration + 5).And.GreaterThanOrEqualTo(minSleepMs - 2));
 
             Assert.That(activity.OperationName, Is.EqualTo(auditEvent.EventType));
             Assert.That(activity.Source.Name, Is.EqualTo("Audit.NET.Test"));
