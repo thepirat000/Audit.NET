@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -29,12 +31,32 @@ namespace Audit.ImmuDB.Providers;
 /// <item><b>ValueSelector</b>: <c>Func&lt;AuditEvent, byte[]&gt;</c> to select the value for the event. Default is the event serialized to JSON and converted to a byte array.</item>
 /// <item><b>UseVerifiedMethods</b>: <c>bool</c> indicating whether to use verified methods for setting values. Default is <c>false</c>.</item>
 /// <item><b>ExpirationTimeout</b>: <c>TimeSpan</c> indicating the expiration timeout for the events stored in ImmuDB. If not set or set to NULL, events will not expire.</item>
+/// <item><b>MaxBatchSize</b>: <c>int</c> maximum number of events written in one transaction by the batched (non-verified, non-expiring) writes. Default is 256.</item>
+/// <item><b>ConcurrentBatches</b>: <c>int</c> number of batches in flight at once per ImmuDB connection. Default is 1.</item>
+/// <item><b>BoundedQueueCapacity</b>: <c>int</c> capacity of the batch queue. When it is full, writes wait for room. If not set, the queue is unbounded.</item>
 /// </list>
 /// </remarks>
 public class ImmuDbDataProvider : AuditDataProvider
 {
-    private static readonly ConcurrentDictionary<uint, ImmuClient> ClientCache = new();
-    private static readonly ConcurrentDictionary<uint, SemaphoreSlim> ClientLocks = new();
+    /// <summary>
+    /// Default value for <see cref="MaxBatchSize"/>.
+    /// </summary>
+    public const int DefaultMaxBatchSize = 256;
+
+    /// <summary>
+    /// Default value for <see cref="ConcurrentBatches"/>.
+    /// </summary>
+    public const int DefaultConcurrentBatches = 1;
+
+    // One client per server/database/credentials. Lazy ensures that concurrent first calls open a single client (and a single server session).
+    private static readonly ConcurrentDictionary<uint, Lazy<Task<ImmuClient>>> ClientCache = new();
+    // VerifiedSet reads and updates the client's local verified state, so verified writes on one client must not overlap.
+    private static readonly ConcurrentDictionary<uint, SemaphoreSlim> VerifiedLocks = new();
+    // Non-verified, non-expiring writes: group commit, ConcurrentBatches SetAll transactions in flight per connection (default 1).
+    // ImmuDB limits concurrent commits per database (default 30) for all its clients together, so the per-connection count must stay small.
+    private static readonly ConcurrentDictionary<uint, Lazy<ImmuDbBatchWriter>> BatchWriters = new();
+    // ExpirableSet cannot be batched (SetAll does not carry the expiration metadata): bounded to ConcurrentBatches writes in flight per connection.
+    private static readonly ConcurrentDictionary<uint, SemaphoreSlim> ExpirableSlots = new();
     
     /// <summary>
     /// Action to configure the ImmuDB client.
@@ -75,21 +97,69 @@ public class ImmuDbDataProvider : AuditDataProvider
     /// Indicates whether to use verified methods for setting values in ImmuDB. If true, uses `VerifiedSet`; otherwise, uses `Set`.
     /// </summary>
     public bool UseVerifiedMethods { get; set; }
+
+    private int _maxBatchSize = DefaultMaxBatchSize;
+    private int _concurrentBatches = DefaultConcurrentBatches;
+    private int? _boundedQueueCapacity;
+
+    /// <summary>
+    /// Maximum number of events written in one transaction (<c>SetAll</c>) by the batched writes: those that are neither verified nor expiring.
+    /// Concurrent audit events for the same connection (server, database and credentials) are queued and committed together; each caller waits for the commit of its own event.
+    /// Must not exceed the database's maximum entries per transaction (1024 by default). Default is 256. Set to 1 to write every event in its own transaction.
+    /// The value is shared by all the providers using the same connection, and is taken from the first one that writes to it.
+    /// </summary>
+    public int MaxBatchSize
+    {
+        get => _maxBatchSize;
+        set => _maxBatchSize = value >= 1 ? value : throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.");
+    }
+
+    /// <summary>
+    /// Number of batches (or expiring writes) in flight at once per ImmuDB connection. Default is 1: a single writer already adapts, since the batch grows with the number of waiting events.
+    /// ImmuDB limits the concurrent commits of a database for all of its clients together (30 by default), so with N application instances
+    /// up to N x ConcurrentBatches transactions may be in flight. Verified writes are always executed one at a time per connection.
+    /// The value is shared by all the providers using the same connection, and is taken from the first one that writes to it.
+    /// </summary>
+    public int ConcurrentBatches
+    {
+        get => _concurrentBatches;
+        set => _concurrentBatches = value >= 1 ? value : throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.");
+    }
+
+    /// <summary>
+    /// Capacity of the non-verified, non-expiring write queue per connection. If set, a write waits for room when the queue is full
+    /// (the cancellation token is honored while it waits).
+    /// If null (the default), the queue is unbounded. The value is shared by providers using the same connection and is taken from the first provider that creates its batch writer.
+    /// </summary>
+    public int? BoundedQueueCapacity
+    {
+        get => _boundedQueueCapacity;
+        set => _boundedQueueCapacity = value.HasValue && value.Value < 1 ? throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.") : value;
+    }
     
     static ImmuDbDataProvider()
     {
         // Register the ImmuDB SDK resources release on process exit
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => HandleProcessExit();
+    }
+
+    internal static void HandleProcessExit()
+    {
+        // Commit what is already queued before the SDK resources are released
+        IgnoreCleanupFailure(() => Task.WhenAll(BatchWriters.Values.Where(w => w.IsValueCreated).Select(w => w.Value.StopAsync())).Wait(TimeSpan.FromSeconds(5)));
+        IgnoreCleanupFailure(() => ImmuClient.ReleaseSdkResources().GetAwaiter().GetResult());
+    }
+
+    internal static void IgnoreCleanupFailure(Action cleanup)
+    {
+        try
         {
-            try
-            {
-                ImmuClient.ReleaseSdkResources();
-            }
-            catch
-            {
-                // Ignore any exceptions during the release of resources
-            }
-        };
+            cleanup();
+        }
+        catch
+        {
+            // Ignore exceptions during process shutdown
+        }
     }
 
     /// <summary>
@@ -118,6 +188,18 @@ public class ImmuDbDataProvider : AuditDataProvider
             ValueSelector = immuConfig._valueSelector;
             UseVerifiedMethods = immuConfig._useVerifiedMethods;
             ExpirationTimeout = immuConfig._timeout;
+            if (immuConfig._maxBatchSize.HasValue)
+            {
+                MaxBatchSize = immuConfig._maxBatchSize.Value;
+            }
+            if (immuConfig._concurrentBatches.HasValue)
+            {
+                ConcurrentBatches = immuConfig._concurrentBatches.Value;
+            }
+            if (immuConfig._boundedQueueCapacity.HasValue)
+            {
+                BoundedQueueCapacity = immuConfig._boundedQueueCapacity.Value;
+            }
         }
     }
 
@@ -164,7 +246,21 @@ public class ImmuDbDataProvider : AuditDataProvider
         var value = ValueSelector?.Invoke(auditEvent) ?? Utils.ToByteArray(auditEvent.ToJson());
         var expiration = ExpirationTimeout.GetValue(auditEvent);
 
-        var semaphore = ClientLocks.GetOrAdd(hash, _ => new SemaphoreSlim(1, 1));
+        if (!expiration.HasValue && !UseVerifiedMethods)
+        {
+            // Batched: queued, and committed together with the other events waiting on this connection.
+            // The cancellation token is honored until the event is queued; once queued, it is written.
+            cancellationToken.ThrowIfCancellationRequested();
+            var writer = BatchWriters.GetOrAdd(hash, _ => new Lazy<ImmuDbBatchWriter>(() => new ImmuDbBatchWriter(client, MaxBatchSize, ConcurrentBatches, BoundedQueueCapacity))).Value;
+            await writer.WriteAsync(key, value, cancellationToken);
+            return;
+        }
+
+        // Expiring writes take one of ConcurrentBatches slots. Verified writes run one at a time:
+        // VerifiedSet reads and then replaces the client's local verified state.
+        var semaphore = expiration.HasValue
+            ? ExpirableSlots.GetOrAdd(hash, _ => new SemaphoreSlim(ConcurrentBatches))
+            : VerifiedLocks.GetOrAdd(hash, _ => new SemaphoreSlim(1, 1));
 
         await semaphore.WaitAsync(cancellationToken);
 
@@ -172,15 +268,11 @@ public class ImmuDbDataProvider : AuditDataProvider
         {
             if (expiration.HasValue)
             {
-                await client.ExpirableSet(key, value, DateTime.Now.Add(expiration.Value));
-            }
-            else if (UseVerifiedMethods)
-            {
-                await client.VerifiedSet(key, value);
+                await ServerBusyRetry.RunAsync(() => client.ExpirableSet(key, value, DateTime.Now.Add(expiration.Value)));
             }
             else
             {
-                await client.Set(key, value);
+                await ServerBusyRetry.RunAsync(() => client.VerifiedSet(key, value));
             }
         }
         finally
@@ -194,12 +286,24 @@ public class ImmuDbDataProvider : AuditDataProvider
     /// </summary>
     internal static async Task ResetClientCacheAsync()
     {
-        foreach (var client in ClientCache.Values)
+        foreach (var writer in BatchWriters.Values)
         {
-            await client.Close();
+            if (writer.IsValueCreated)
+            {
+                await writer.Value.StopAsync();
+            }
+        }
+        BatchWriters.Clear();
+        foreach (var lazyClient in ClientCache.Values)
+        {
+            if (lazyClient.IsValueCreated && lazyClient.Value.Status == TaskStatus.RanToCompletion)
+            {
+                await lazyClient.Value.Result.Close();
+            }
         }
         ClientCache.Clear();
-        ClientLocks.Clear();
+        VerifiedLocks.Clear();
+        ExpirableSlots.Clear();
     }
 
     private async Task<(uint Hash, ImmuClient Client)> GetOrCreateClientAsync(AuditEvent auditEvent)
@@ -212,21 +316,30 @@ public class ImmuDbDataProvider : AuditDataProvider
         var username = Username.GetValue(auditEvent) ?? builder.Username;
         var password = Password.GetValue(auditEvent) ?? builder.Password;
 
-        var hash = Fnv1AHash($"{database}|{username}|{password}");
+        // The server address is part of the key: providers pointing to different servers must not share a client
+        var hash = Fnv1AHash($"{builder.ServerUrl}|{builder.ServerPort}|{database}|{username}|{password}");
 
-        if (ClientCache.TryGetValue(hash, out var client))
+        var lazyClient = ClientCache.GetOrAdd(hash, _ => new Lazy<Task<ImmuClient>>(() => OpenClientAsync(builder, username, password, database)));
+
+        try
         {
-            return (hash, client);
+            return (hash, await lazyClient.Value);
         }
+        catch
+        {
+            // Do not cache a failed connection attempt, so the next call retries
+            ((ICollection<KeyValuePair<uint, Lazy<Task<ImmuClient>>>>)ClientCache).Remove(new KeyValuePair<uint, Lazy<Task<ImmuClient>>>(hash, lazyClient));
+            throw;
+        }
+    }
 
-        client = builder.Build();
+    private static async Task<ImmuClient> OpenClientAsync(ImmuClientBuilder builder, string username, string password, string database)
+    {
+        var client = builder.Build();
 
         await client.Open(username, password, database);
-        
-        ClientCache[hash] = client;
-        ClientLocks[hash] = new SemaphoreSlim(1, 1);
 
-        return (hash, client);
+        return client;
     }
 
     /// <summary>

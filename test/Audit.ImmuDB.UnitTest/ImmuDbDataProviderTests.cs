@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -63,7 +64,7 @@ namespace Audit.ImmuDB.UnitTest
         [OneTimeTearDown]
         public void TearDown()
         {
-            ImmuClient.ReleaseSdkResources();
+            ImmuDbDataProvider.HandleProcessExit();
         }
 
         [SetUp]
@@ -431,6 +432,332 @@ namespace Audit.ImmuDB.UnitTest
 
             Assert.That(client1.IsClosed, Is.True);
             Assert.That(client2.IsClosed, Is.True);
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_ConcurrentFirstCalls_OpenOneClient()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var start = new TaskCompletionSource<bool>();
+            var tasks = new Task<ImmuClient>[16];
+            for (int i = 0; i < tasks.Length; i++)
+            {
+                tasks[i] = Task.Run(async () =>
+                {
+                    await start.Task;
+                    return await provider.GetClientAsync(null);
+                });
+            }
+
+            start.SetResult(true);
+            var clients = await Task.WhenAll(tasks);
+
+            foreach (var client in clients)
+            {
+                Assert.That(client, Is.SameAs(clients[0]), "Concurrent first calls should open a single client (and a single server session).");
+            }
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_ClientCache_KeyIncludesServer()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var providerA = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            // Same database and credentials, different server (no ImmuDB listening on this port)
+            var providerB = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl).WithServerPort(3399)));
+
+            var clientA = await providerA.GetClientAsync(null);
+            ImmuClient clientB = null;
+            try
+            {
+                clientB = await providerB.GetClientAsync(null);
+            }
+            catch (Exception)
+            {
+                // Expected: there is no server on that port
+            }
+
+            Assert.That(clientB, Is.Not.SameAs(clientA), "A provider pointing to a different server must not reuse the cached client.");
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_ConcurrentWrites()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .MaxBatchSize(16)
+                .ConcurrentBatches(2)
+                .BoundedQueueCapacity(256)
+                .ValueSelector(ev => ev.EventType));
+
+            var events = new AuditEvent[200];
+            var tasks = new Task<object>[events.Length];
+            for (int i = 0; i < events.Length; i++)
+            {
+                events[i] = new AuditEvent() { EventType = $"ConcurrentEvent{i}" };
+                tasks[i] = provider.InsertEventAsync(events[i]);
+            }
+            var keys = await Task.WhenAll(tasks);
+
+            var client = await provider.GetClientAsync(null);
+            var txIds = new HashSet<ulong>();
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var entry = await client.Get((byte[])keys[i], 0UL);
+                Assert.That(entry.Value, Is.EqualTo(Encoding.UTF8.GetBytes(events[i].EventType)));
+                txIds.Add(entry.Tx);
+            }
+
+            // Concurrent events are committed together: fewer transactions than events
+            Assert.That(txIds.Count, Is.LessThan(events.Length));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_StopWhileWriting_CompletesEveryAcceptedWrite()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var client = await provider.GetClientAsync(null);
+            var writer = new ImmuDbBatchWriter(client, 16, 1);
+
+            // Writes race with StopAsync: each one is either refused (ObjectDisposedException) or accepted and then committed
+            var writes = Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
+            {
+                try
+                {
+                    await writer.WriteAsync(Encoding.UTF8.GetBytes($"stop-{Guid.NewGuid()}"), Encoding.UTF8.GetBytes($"value{i}"));
+                    return true;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+            })).ToArray();
+            var stop = Task.Run(() => writer.StopAsync());
+
+            var all = Task.WhenAll(writes.Cast<Task>().Append(stop));
+            var finished = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(30)));
+            Assert.That(finished, Is.SameAs(all), "a write was accepted but never completed");
+            await all;
+
+            Assert.ThrowsAsync<ObjectDisposedException>(() => writer.WriteAsync(new byte[] { 1 }, new byte[] { 1 }));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_Batch_SameKeyFallsBackToSingleWrites()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            // The same key twice in one transaction is rejected by ImmuDB ("duplicated key"):
+            // the batch must fall back to one write per event, and every caller must succeed
+            var key = $"same-key-{Guid.NewGuid()}";
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .KeySelector(_ => Encoding.UTF8.GetBytes(key))
+                .ValueSelector(ev => Encoding.UTF8.GetBytes(ev.EventType))
+                .ConcurrentBatches(1));
+
+            var tasks = new Task<object>[32];
+            for (int i = 0; i < tasks.Length; i++)
+            {
+                tasks[i] = provider.InsertEventAsync(new AuditEvent() { EventType = $"SameKey{i}" });
+            }
+            await Task.WhenAll(tasks);
+
+            var client = await provider.GetClientAsync(null);
+            var entry = await client.Get(key);
+            Assert.That(Encoding.UTF8.GetString(entry.Value), Does.StartWith("SameKey"));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_BoundedQueueFull_WaitsForRoom()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var client = await provider.GetClientAsync(null);
+            var writer = new ImmuDbBatchWriter(client, 1, 1, 1);
+
+            // One write per commit and room for one more in the queue: most of the burst waits for room, and every write is committed
+            var keys = Enumerable.Range(0, 200).Select(i => Encoding.UTF8.GetBytes($"wait-{Guid.NewGuid()}")).ToArray();
+            await Task.WhenAll(keys.Select((key, i) => Task.Run(() => writer.WriteAsync(key, Encoding.UTF8.GetBytes($"value{i}")))));
+            await writer.StopAsync();
+
+            for (var i = 0; i < keys.Length; i++)
+            {
+                var entry = await client.Get(keys[i], 0UL);
+                Assert.That(entry.Value, Is.EqualTo(Encoding.UTF8.GetBytes($"value{i}")));
+            }
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_BoundedQueueFull_CancelWhileWaiting()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var client = await provider.GetClientAsync(null);
+            var writer = new ImmuDbBatchWriter(client, 1, 1, 1);
+
+            // Each write either is committed, or is cancelled while waiting for room and never written
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            var keys = Enumerable.Range(0, 1000).Select(i => Encoding.UTF8.GetBytes($"cancel-{Guid.NewGuid()}")).ToArray();
+            var writes = keys.Select(key => Task.Run(async () =>
+            {
+                try
+                {
+                    await writer.WriteAsync(key, key, cts.Token);
+                    return true;
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+            })).ToArray();
+            var committed = await Task.WhenAll(writes);
+            await writer.StopAsync();
+
+            Assert.That(committed, Does.Contain(true));
+            Assert.That(committed, Does.Contain(false));
+            for (var i = 0; i < keys.Length; i++)
+            {
+                if (committed[i])
+                {
+                    var entry = await client.Get(keys[i], 0UL);
+                    Assert.That(entry.Value, Is.EqualTo(keys[i]));
+                }
+            }
+            foreach (var i in Enumerable.Range(0, keys.Length).Where(i => !committed[i]).Take(20))
+            {
+                Assert.CatchAsync<Exception>(() => client.Get(keys[i], 0UL), "a cancelled write was stored");
+            }
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_SingleWriteFailureIsReturnedToCaller()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .MaxBatchSize(1)
+                .KeySelector(_ => new byte[1025]));
+
+            Assert.CatchAsync<Exception>(() => provider.InsertEventAsync(new AuditEvent()));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_FallbackReportsEachEntryFailure()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .MaxBatchSize(32)
+                .ConcurrentBatches(1)
+                .KeySelector(ev => ev.EventType.StartsWith("Invalid") ? new byte[1025] : Encoding.UTF8.GetBytes(Guid.NewGuid().ToString()))
+                .ValueSelector(ev => ev.EventType));
+
+            var writes = Enumerable.Range(0, 128).Select(async i =>
+            {
+                try
+                {
+                    await provider.InsertEventAsync(new AuditEvent { EventType = i % 2 == 0 ? $"Invalid{i}" : $"Valid{i}" });
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }).ToArray();
+
+            var results = await Task.WhenAll(writes);
+            Assert.That(results.Count(result => result), Is.EqualTo(64));
+            Assert.That(results.Count(result => !result), Is.EqualTo(64));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_MixedVerifiedAndExpiringWrites()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            // Verified writes (one at a time) and expiring writes (ConcurrentBatches slots) on the same client at the same time
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseVerified)
+                .Username(UsernameVerified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .UseVerifiedMethods()
+                .ValueSelector(ev => Encoding.UTF8.GetBytes(ev.EventType))
+                .ExpirationTimeout(ev => ev.EventType.EndsWith("0") ? (TimeSpan?)TimeSpan.FromMinutes(10) : null));
+
+            var events = new AuditEvent[64];
+            var tasks = new Task<object>[events.Length];
+            for (int i = 0; i < events.Length; i++)
+            {
+                events[i] = new AuditEvent() { EventType = $"Mixed{i}{i % 2}" };
+                tasks[i] = provider.InsertEventAsync(events[i]);
+            }
+            var keys = await Task.WhenAll(tasks);
+
+            var client = await provider.GetClientAsync(null);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var entry = await client.VerifiedGet((byte[])keys[i]);
+                Assert.That(entry.Value, Is.EqualTo(Encoding.UTF8.GetBytes(events[i].EventType)));
+            }
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
         }
 
         [Test]

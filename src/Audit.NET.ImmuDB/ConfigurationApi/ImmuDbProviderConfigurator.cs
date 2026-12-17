@@ -16,6 +16,9 @@ namespace Audit.ImmuDB.ConfigurationApi
         internal Func<AuditEvent, byte[]> _keySelector;
         internal Func<AuditEvent, byte[]> _valueSelector;
         internal bool _useVerifiedMethods;
+        internal int? _maxBatchSize;
+        internal int? _concurrentBatches;
+        internal int? _boundedQueueCapacity;
 
         public IImmuDbProviderConfigurator ClientBuilder(Action<ImmuClientBuilder> clientBuilderAction)
         {
@@ -80,6 +83,36 @@ namespace Audit.ImmuDB.ConfigurationApi
         public IImmuDbProviderConfigurator UseVerifiedMethods(bool useVerifiedMethods = true)
         {
             _useVerifiedMethods = useVerifiedMethods;
+            return this;
+        }
+
+        public IImmuDbProviderConfigurator MaxBatchSize(int maxBatchSize)
+        {
+            if (maxBatchSize < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxBatchSize), "Must be greater than zero.");
+            }
+            _maxBatchSize = maxBatchSize;
+            return this;
+        }
+
+        public IImmuDbProviderConfigurator ConcurrentBatches(int concurrentBatches)
+        {
+            if (concurrentBatches < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(concurrentBatches), "Must be greater than zero.");
+            }
+            _concurrentBatches = concurrentBatches;
+            return this;
+        }
+
+        public IImmuDbProviderConfigurator BoundedQueueCapacity(int capacity)
+        {
+            if (capacity < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(capacity), "Must be greater than zero.");
+            }
+            _boundedQueueCapacity = capacity;
             return this;
         }
 
