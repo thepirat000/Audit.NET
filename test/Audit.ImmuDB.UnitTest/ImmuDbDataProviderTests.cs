@@ -603,7 +603,7 @@ namespace Audit.ImmuDB.UnitTest
         }
 
         [Test]
-        public async Task TestImmuDbBatchWriter_BoundedQueueFull_RejectsWithQueueFullError()
+        public async Task TestImmuDbBatchWriter_BoundedQueueFull_WaitsForRoom()
         {
             await ImmuDbDataProvider.ResetClientCacheAsync();
             var provider = new ImmuDbDataProvider(c => c
@@ -614,29 +614,64 @@ namespace Audit.ImmuDB.UnitTest
             var client = await provider.GetClientAsync(null);
             var writer = new ImmuDbBatchWriter(client, 1, 1, 1);
 
-            // One write per commit and room for one more in the queue: a burst of writes must overflow it
-            var writes = Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
+            // One write per commit and room for one more in the queue: most of the burst waits for room, and every write is committed
+            var keys = Enumerable.Range(0, 200).Select(i => Encoding.UTF8.GetBytes($"wait-{Guid.NewGuid()}")).ToArray();
+            await Task.WhenAll(keys.Select((key, i) => Task.Run(() => writer.WriteAsync(key, Encoding.UTF8.GetBytes($"value{i}")))));
+            await writer.StopAsync();
+
+            for (var i = 0; i < keys.Length; i++)
+            {
+                var entry = await client.Get(keys[i], 0UL);
+                Assert.That(entry.Value, Is.EqualTo(Encoding.UTF8.GetBytes($"value{i}")));
+            }
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_BoundedQueueFull_CancelWhileWaiting()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var client = await provider.GetClientAsync(null);
+            var writer = new ImmuDbBatchWriter(client, 1, 1, 1);
+
+            // Each write either is committed, or is cancelled while waiting for room and never written
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            var keys = Enumerable.Range(0, 1000).Select(i => Encoding.UTF8.GetBytes($"cancel-{Guid.NewGuid()}")).ToArray();
+            var writes = keys.Select(key => Task.Run(async () =>
             {
                 try
                 {
-                    await writer.WriteAsync(Encoding.UTF8.GetBytes($"full-{Guid.NewGuid()}"), Encoding.UTF8.GetBytes($"value{i}"));
-                    return "committed";
+                    await writer.WriteAsync(key, key, cts.Token);
+                    return true;
                 }
-                catch (ObjectDisposedException)
+                catch (OperationCanceledException)
                 {
-                    return "disposed";
-                }
-                catch (InvalidOperationException)
-                {
-                    return "full";
+                    return false;
                 }
             })).ToArray();
-            var results = await Task.WhenAll(writes);
+            var committed = await Task.WhenAll(writes);
             await writer.StopAsync();
 
-            Assert.That(results, Does.Contain("full"));
-            Assert.That(results, Does.Contain("committed"));
-            Assert.That(results, Does.Not.Contain("disposed"));
+            Assert.That(committed, Does.Contain(true));
+            Assert.That(committed, Does.Contain(false));
+            for (var i = 0; i < keys.Length; i++)
+            {
+                if (committed[i])
+                {
+                    var entry = await client.Get(keys[i], 0UL);
+                    Assert.That(entry.Value, Is.EqualTo(keys[i]));
+                }
+            }
+            foreach (var i in Enumerable.Range(0, keys.Length).Where(i => !committed[i]).Take(20))
+            {
+                Assert.CatchAsync<Exception>(() => client.Get(keys[i], 0UL), "a cancelled write was stored");
+            }
 
             await ImmuDbDataProvider.ResetClientCacheAsync();
         }

@@ -33,7 +33,7 @@ namespace Audit.ImmuDB.Providers;
 /// <item><b>ExpirationTimeout</b>: <c>TimeSpan</c> indicating the expiration timeout for the events stored in ImmuDB. If not set or set to NULL, events will not expire.</item>
 /// <item><b>MaxBatchSize</b>: <c>int</c> maximum number of events written in one transaction by the batched (non-verified, non-expiring) writes. Default is 256.</item>
 /// <item><b>ConcurrentBatches</b>: <c>int</c> number of batches in flight at once per ImmuDB connection. Default is 1.</item>
-/// <item><b>BoundedQueueCapacity</b>: <c>int</c> capacity of the batch queue. If not set, the queue is unbounded.</item>
+/// <item><b>BoundedQueueCapacity</b>: <c>int</c> capacity of the batch queue. When it is full, writes wait for room. If not set, the queue is unbounded.</item>
 /// </list>
 /// </remarks>
 public class ImmuDbDataProvider : AuditDataProvider
@@ -127,7 +127,8 @@ public class ImmuDbDataProvider : AuditDataProvider
     }
 
     /// <summary>
-    /// Capacity of the non-verified, non-expiring write queue per connection. If set, writes fail immediately when the queue is full.
+    /// Capacity of the non-verified, non-expiring write queue per connection. If set, a write waits for room when the queue is full
+    /// (the cancellation token is honored while it waits).
     /// If null (the default), the queue is unbounded. The value is shared by providers using the same connection and is taken from the first provider that creates its batch writer.
     /// </summary>
     public int? BoundedQueueCapacity
