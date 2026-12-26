@@ -458,7 +458,7 @@ For path-aware redaction on complex properties, prefer `.Override(..., (entry, c
 #### EF Core complex collections (EF Core 10+)
 
 > [!WARNING]
-> **Limitation (complex collections only):** `[AuditIgnore]`, `[AuditOverride]` and their fluent equivalents apply to the collection property as a whole, **not to the members of its elements**. A member marked with `[AuditIgnore]` is still audited. Single complex properties are not affected.
+> **Limitation (complex collections only):** EF Core stores a complex collection as a single value, so `[AuditIgnore]`, `[AuditOverride]` and their fluent equivalents (`Ignore`, `Override`, `Format`) can only be applied to the collection property itself. They are **not applied to the members of the collection elements**: a member marked with `[AuditIgnore]` will still be included in the audit. Single complex properties are not affected.
 
 To exclude or redact members of the elements, use `.Override()` on the collection property and return the value to audit (`SourceValue` can be `null`):
 
