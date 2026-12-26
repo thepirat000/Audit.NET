@@ -575,5 +575,43 @@ namespace Audit.EntityFramework.Core.UnitTest
             });
         }
     }
+
+    public class Context_ComplexCollectionMemberFilter : AuditDbContext
+    {
+        public class Credential
+        {
+            public string Name { get; set; }
+            public string Secret { get; set; }
+        }
+
+        public class User
+        {
+            public int Id { get; set; }
+            public List<Credential> Credentials { get; set; } = new();
+        }
+
+        private readonly string _dbName;
+
+        public Context_ComplexCollectionMemberFilter(string dbName)
+        {
+            _dbName = dbName;
+        }
+
+        public DbSet<User> Users { get; set; }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+        {
+            if (!optionsBuilder.IsConfigured)
+            {
+                optionsBuilder.UseSqlServer(TestHelper.GetConnectionString(_dbName));
+            }
+        }
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<User>().Property(x => x.Id).ValueGeneratedNever();
+            modelBuilder.Entity<User>().ComplexCollection(u => u.Credentials, b => b.ToJson());
+        }
+    }
 #endif
 }

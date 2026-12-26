@@ -455,6 +455,21 @@ Audit.EntityFramework.Configuration.Setup()
 For path-aware redaction on complex properties, prefer `.Override(..., (entry, ctx) => ...)` over `.Format()`.
 `.Format()` on a parent complex property uses the same one-level fallback; the formatter receives each leaf `SourceValue`.
 
+#### EF Core complex collections (EF Core 10+)
+
+> [!WARNING]
+> **Limitation (complex collections only):** `[AuditIgnore]`, `[AuditOverride]` and their fluent equivalents apply to the collection property as a whole, **not to the members of its elements**. A member marked with `[AuditIgnore]` is still audited. Single complex properties are not affected.
+
+To exclude or redact members of the elements, use `.Override()` on the collection property and return the value to audit (`SourceValue` can be `null`):
+
+```c#
+Audit.EntityFramework.Configuration.Setup()
+    .ForContext<MyContext>(config => config
+        .ForEntity<User>(u => u
+            .Override(x => x.Credentials, (_, ctx) =>
+                (ctx.SourceValue as List<Credential>)?.Select(c => new { c.Name }).ToList())));
+```
+
 ### Fluent API
 
 You can configure the settings via a convenient Fluent API provided by the method `Audit.EntityFramework.Configuration.Setup()`, this is the most straightforward way to configure the library.

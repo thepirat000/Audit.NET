@@ -23,6 +23,7 @@ public class EfCoreComplexPropertyConfigTests
 #if EF_CORE_10_OR_GREATER
         Audit.EntityFramework.Configuration.Reset<Context_ComplexTypes_Json>();
         Audit.EntityFramework.Configuration.Reset<Context_ComplexNestedCollection>();
+        Audit.EntityFramework.Configuration.Reset<Context_ComplexCollectionMemberFilter>();
 #endif
     }
 
@@ -32,6 +33,7 @@ public class EfCoreComplexPropertyConfigTests
 #if EF_CORE_10_OR_GREATER
         Audit.EntityFramework.Configuration.Reset<Context_ComplexTypes_Json>();
         Audit.EntityFramework.Configuration.Reset<Context_ComplexNestedCollection>();
+        Audit.EntityFramework.Configuration.Reset<Context_ComplexCollectionMemberFilter>();
 #endif
     }
 
@@ -376,6 +378,53 @@ public class EfCoreComplexPropertyConfigTests
         Assert.That(complexesChange.OriginalValue, Is.EqualTo("Complexes"));
 
         context.Database.EnsureDeleted();
+    }
+
+    [Test]
+    public void Test_EF_ComplexCollection_OverrideCanExcludeElementMembers()
+    {
+        var db = nameof(Test_EF_ComplexCollection_OverrideCanExcludeElementMembers);
+        Audit.Core.Configuration.Setup().UseInMemoryProvider(out var dp);
+
+        Audit.EntityFramework.Configuration.Setup()
+            .ForContext<Context_ComplexCollectionMemberFilter>(c => c
+                .ForEntity<Context_ComplexCollectionMemberFilter.User>(u => u
+                    .Override(x => x.Credentials, (_, ctx) =>
+                        (ctx.SourceValue as List<Context_ComplexCollectionMemberFilter.Credential>)?.Select(x => new { x.Name }).ToList())));
+
+        using (var context = new Context_ComplexCollectionMemberFilter(db))
+        {
+            context.Database.EnsureDeleted();
+            context.Database.EnsureCreated();
+
+            context.Users.Add(new Context_ComplexCollectionMemberFilter.User
+            {
+                Id = 1,
+                Credentials = { new Context_ComplexCollectionMemberFilter.Credential { Name = "api", Secret = "S3CRET-1" } }
+            });
+            context.SaveChanges();
+        }
+
+        using (var context = new Context_ComplexCollectionMemberFilter(db))
+        {
+            context.Users.Single().Credentials.Add(new Context_ComplexCollectionMemberFilter.Credential { Name = "web", Secret = "S3CRET-2" });
+            context.SaveChanges();
+        }
+
+        var evs = GetEntityFrameworkEvents(dp);
+        Assert.That(evs, Has.Count.EqualTo(2));
+
+        var all = string.Join("\n", evs.Select(e => Audit.Core.Configuration.JsonAdapter.Serialize(e)));
+        Assert.That(all, Does.Contain("api"));
+        Assert.That(all, Does.Contain("web"));
+        Assert.That(all, Does.Not.Contain("S3CRET"));
+
+        var change = evs[1].Entries[0].Changes.Single(c => c.ColumnName == "Credentials");
+        Assert.That(change.OriginalValue, Is.Not.Null);
+        Assert.That(change.NewValue, Is.Not.Null);
+
+        using var cleanup = new Context_ComplexCollectionMemberFilter(db);
+        cleanup.Database.EnsureDeleted();
     }
 #endif
 }
